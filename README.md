@@ -21,7 +21,7 @@ A fully local, zero-cost RAG (Retrieval-Augmented Generation) backend built with
 └─────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────┐
-│                      RETRIEVAL PIPELINE                         │
+│                      RETRIEVAL PIPELINE (Phase 3)               │
 │                                                                 │
 │  User Question                                                  │
 │       │                                                         │
@@ -30,17 +30,25 @@ A fully local, zero-cost RAG (Retrieval-Augmented Generation) backend built with
 │       │                                                         │
 │      MISS                                                       │
 │       ▼                                                         │
-│  Ollama Embed ──► pgvector cosine search ──► top-20 chunks     │
-│                                                   │             │
-│                                                   ▼             │
-│                                         Cross-Encoder Rerank   │
-│                                         (ms-marco-MiniLM)      │
-│                                                   │             │
-│                                               top-5 chunks     │
-│                                                   │             │
-│                                                   ▼             │
-│                                          Llama 3 (Ollama)      │
-│                                          Streaming via SSE     │
+│  Query Rewriting (Ollama) — improve search coverage            │
+│       │                                                         │
+│       ├──────────────────────┐                                  │
+│       ▼                      ▼                                  │
+│  pgvector cosine       BM25 keyword search                      │
+│  (semantic)            (exact terms, names)                     │
+│       │                      │                                  │
+│       └──────────┬───────────┘                                  │
+│                  ▼                                              │
+│     Reciprocal Rank Fusion (RRF)                                │
+│     (merge without score normalization)                         │
+│                  │                                              │
+│                  ▼                                              │
+│     Cross-Encoder Rerank (ms-marco-MiniLM)                      │
+│                  │                                              │
+│              top-5 chunks                                       │
+│                  │                                              │
+│                  ▼                                              │
+│         Llama 3 (Ollama) — Streaming via SSE                    │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -66,7 +74,7 @@ A fully local, zero-cost RAG (Retrieval-Augmented Generation) backend built with
 
 1. **Ingestion** — Documents are split with a sliding window (512 tokens, 50-token overlap) to preserve context at chunk boundaries. Each chunk is embedded with `nomic-embed-text` (768 dimensions) and stored in PostgreSQL with a HNSW index for fast ANN search.
 
-2. **Two-stage retrieval** — Vector search retrieves the top-20 candidate chunks by cosine similarity (fast, approximate). A cross-encoder then re-scores each `(question, chunk)` pair together (slow, precise) and selects the top-5. This combination gives both speed and accuracy.
+2. **Hybrid retrieval with RRF** — The question is first rewritten by Ollama for better keyword coverage. Two searches then run in parallel: vector search (semantic similarity via pgvector) and BM25 keyword search (exact term matching via PostgreSQL tsvector). Results are merged with Reciprocal Rank Fusion — no score normalization needed since RRF only uses rank order. A cross-encoder then re-scores the fused top-K by reading `(question, chunk)` together and selects top-5.
 
 3. **Grounded generation** — The top-5 chunks are injected into a system prompt that instructs the LLM to answer *only* from the provided context. Hallucination is structurally prevented, not just prompted against.
 
@@ -83,6 +91,8 @@ A fully local, zero-cost RAG (Retrieval-Augmented Generation) backend built with
 | `DELETE` | `/documents/{id}` | Delete document and all its chunks |
 | `POST` | `/query` | Ask a question — streams answer via SSE |
 | `POST` | `/query/chunks` | Debug endpoint — returns raw retrieved chunks |
+| `POST` | `/eval/run` | Run full evaluation suite, returns metrics per question |
+| `GET` | `/eval/test-set` | View the current eval test questions |
 | `GET` | `/health` | Liveness probe — checks DB connectivity |
 
 ## Setup
@@ -152,8 +162,14 @@ curl -X POST http://localhost:8000/query \
 **Why pgvector over Pinecone/Chroma?**
 Vectors live in the same database as document metadata — one query instead of two API calls. ACID transactions mean failed ingestion rolls back cleanly with no orphaned vectors. The HNSW index handles up to ~5M vectors with sub-10ms search latency.
 
-**Why two-stage retrieval (vector + rerank)?**
-Cosine similarity measures topic relatedness, not answer quality. The cross-encoder reads the question and chunk *together*, giving a more precise relevance score. Running it on all stored chunks would be too slow; running it only on the top-20 vector candidates is fast enough (~200ms).
+**Why hybrid search (BM25 + vector) with RRF?**
+Vector search is great at semantic meaning ("car" matches "automobile") but misses exact terms. BM25 is great at exact matches (names, codes, numbers) but has no semantic understanding. RRF merges both ranked lists without needing to normalize scores — you just need rank positions, not raw scores. The result consistently outperforms either search alone.
+
+**Why query rewriting before search?**
+Users ask questions in natural language ("what does Akash know about databases?") but documents use keyword-dense prose ("PostgreSQL, Redis, MySQL expertise"). Rewriting the question into keyword form before search significantly improves BM25 recall and subtly improves vector search recall too.
+
+**Why cross-encoder reranking on fused results?**
+Cosine similarity measures topic relatedness, not answer quality. The cross-encoder reads the question and chunk *together* in a single forward pass, giving a much more precise relevance score. Running it on fused top-K (not all chunks) keeps latency acceptable on CPU.
 
 **Why SSE over WebSockets?**
 SSE is unidirectional (server → client) and HTTP-native. WebSockets are needed only if the client sends data mid-stream. For Q&A, SSE is correct and simpler.
@@ -163,24 +179,34 @@ Zero API cost, zero quota limits, zero vendor lock-in. The embedding and generat
 
 ## Evaluation
 
-Retrieval quality measured using [ragas](https://github.com/explodinggradients/ragas):
+Run the built-in eval suite (Phase 4):
 
-| Metric | Score | What it measures |
-|--------|-------|-----------------|
-| Faithfulness | — | Answer only uses info from context (no hallucination) |
-| Answer Relevance | — | Answer addresses the question |
-| Context Recall | — | Retrieval found all needed chunks |
-| Context Precision | — | Retrieved chunks are relevant (not noise) |
+```bash
+# Evaluate across all documents
+curl -X POST http://localhost:8000/eval/run
 
-*Scores to be populated after eval set is built (Phase 4).*
+# Evaluate against a specific document
+curl -X POST "http://localhost:8000/eval/run?document_id=<your-doc-id>"
+```
+
+Three deterministic metrics, all computed locally — no extra API calls:
+
+| Metric | What it measures |
+|--------|-----------------|
+| **retrieval_coverage** | Do retrieved chunks contain the expected keywords? |
+| **faithfulness** | Does the answer stay grounded in retrieved context (not hallucinate)? |
+| **answer_relevance** | Does the answer address the question's key terms? |
+| **composite_score** | Equal-weighted average of all three |
+
+The test set lives in `app/eval/test_set.json` — 10 questions covering entity extraction, technical skills, project descriptions, and contact info. Edit it to match your documents.
 
 ## Roadmap
 
 - [x] Phase 0 — Project scaffold, DB schema, health check
 - [x] Phase 1 — Document ingestion pipeline (parse → chunk → embed → store)
 - [x] Phase 2 — Retrieval pipeline (vector search → rerank → stream)
-- [ ] Phase 3 — Advanced retrieval (hybrid BM25 + vector, query rewriting)
-- [ ] Phase 4 — Evaluation suite (ragas, 50-question test set)
+- [x] Phase 3 — Hybrid search (BM25 + vector + RRF + query rewriting)
+- [x] Phase 4 — Evaluation suite (3 metrics, local, no extra API needed)
 - [ ] Phase 5 — Rate limiting, API key auth, Render.com deployment
 
 ## Project Structure
@@ -195,11 +221,15 @@ rag-api/
 │   │   └── session.py       # Async engine + session factory
 │   ├── api/
 │   │   ├── documents.py     # Upload, list, delete endpoints
-│   │   └── query.py         # Streaming query + debug chunks endpoint
+│   │   ├── query.py         # Streaming query + debug chunks endpoint
+│   │   └── eval.py          # /eval/run and /eval/test-set endpoints
+│   ├── eval/
+│   │   ├── runner.py        # Eval pipeline: retrieval + generation + metrics
+│   │   └── test_set.json    # 10 test questions with expected keywords
 │   └── services/
 │       ├── embeddings.py    # Ollama embed client
 │       ├── ingestion.py     # Parse → chunk → embed → store
-│       ├── retrieval.py     # Vector search + cross-encoder rerank
+│       ├── retrieval.py     # Hybrid search: BM25 + vector + RRF + rerank
 │       ├── generation.py    # Llama3 streaming via Ollama
 │       └── cache.py         # Upstash Redis query cache
 ├── scripts/

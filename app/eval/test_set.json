@@ -1,0 +1,62 @@
+[
+  {
+    "id": "q01",
+    "question": "What is the candidate's name and current role?",
+    "expected_keywords": ["name", "developer", "engineer", "TCS", "fullstack"],
+    "notes": "Basic entity extraction — should be answered from any resume-like document"
+  },
+  {
+    "id": "q02",
+    "question": "What programming languages does the candidate know?",
+    "expected_keywords": ["Python", "Java", "JavaScript", "TypeScript"],
+    "notes": "Keyword-dense — BM25 should score well here"
+  },
+  {
+    "id": "q03",
+    "question": "What are the candidate's main technical skills?",
+    "expected_keywords": ["skills", "backend", "frontend", "database", "cloud"],
+    "notes": "Broad semantic question — vector search should do better here"
+  },
+  {
+    "id": "q04",
+    "question": "Describe the candidate's work experience.",
+    "expected_keywords": ["experience", "years", "company", "project", "worked"],
+    "notes": "Should pull from the experience section of the resume"
+  },
+  {
+    "id": "q05",
+    "question": "What educational background does the candidate have?",
+    "expected_keywords": ["degree", "university", "bachelor", "engineering", "college"],
+    "notes": "Tests education section retrieval"
+  },
+  {
+    "id": "q06",
+    "question": "Has the candidate worked with cloud platforms like AWS or Azure?",
+    "expected_keywords": ["cloud", "AWS", "Azure", "GCP", "infrastructure"],
+    "notes": "Tests keyword matching for cloud technologies"
+  },
+  {
+    "id": "q07",
+    "question": "What databases has the candidate used?",
+    "expected_keywords": ["PostgreSQL", "MySQL", "MongoDB", "Redis", "database"],
+    "notes": "Database tech — should be in skills or project descriptions"
+  },
+  {
+    "id": "q08",
+    "question": "What kind of projects has the candidate built?",
+    "expected_keywords": ["project", "built", "developed", "application", "system"],
+    "notes": "Project section retrieval — higher semantic variation expected"
+  },
+  {
+    "id": "q09",
+    "question": "Does the candidate have experience with machine learning or AI?",
+    "expected_keywords": ["machine learning", "AI", "ML", "model", "NLP"],
+    "notes": "Tests whether AI-adjacent skills appear in the document"
+  },
+  {
+    "id": "q10",
+    "question": "What is the candidate's contact information?",
+    "expected_keywords": ["email", "phone", "linkedin", "github", "contact"],
+    "notes": "Should be in document header — tests chunk coverage at document boundaries"
+  }
+]

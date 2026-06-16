@@ -67,3 +67,6 @@ app.include_router(documents_router, prefix="/documents", tags=["documents"])
 
 from app.api.query import router as query_router  # noqa: E402
 app.include_router(query_router, prefix="/query", tags=["query"])
+
+from app.api.eval import router as eval_router  # noqa: E402
+app.include_router(eval_router, prefix="/eval", tags=["eval"])
